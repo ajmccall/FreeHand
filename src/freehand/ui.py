@@ -1272,6 +1272,7 @@ class Interactive:
         self.snap_lock = threading.Lock()                 # one git at a time in the snapshot repository
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/diff
         self.asking: str | None = None                    # the question on screen in place of the input, by its title
+        self.herdr: HerdrReporter | None = None
         self.open(session_dir)
         self.setup_due = session.credentials_problem(self.agent.cfg) is not None   # the sign-in is offered once
         # `freehand "task"`: sent at once, or waiting in the input while the person signs in first
@@ -1280,9 +1281,6 @@ class Interactive:
             self.prefill = first
 
     def open(self, session_dir: Path) -> None:
-        previous_reporter = getattr(self, "herdr", None)
-        if previous_reporter is not None:
-            previous_reporter.close()
         self.dir = session_dir
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
@@ -1295,7 +1293,8 @@ class Interactive:
         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
-        self.herdr = HerdrReporter(session_dir.name)
+        if self.herdr is not None:
+            self.herdr.state("idle", session_id=session_dir.name)
         self.snap_warned = False
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
 
@@ -1605,6 +1604,15 @@ class Interactive:
         threading.Thread(target=work, name="freehand-models", daemon=True).start()
 
     def run(self) -> int:
+        self.herdr = HerdrReporter(self.dir.name)
+        try:
+            return self._run()
+        finally:
+            with self.queue_lock:
+                self.herdr.close()
+                self.herdr = None
+
+    def _run(self) -> int:
         from prompt_toolkit.patch_stdout import patch_stdout
         if self.log is not None:
             sys.stdout.write("\x1b[?1049h")    # the alternate screen, left once at the end
@@ -1626,7 +1634,6 @@ class Interactive:
                 finally:
                     self.terminal_theme.close()
         finally:
-            self.herdr.close()
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
                 # hold_screen skips; left off, every long line in the shell afterwards is cut at the edge.
@@ -1833,7 +1840,8 @@ class Interactive:
         return {**COMMANDS, **mine}
 
     def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
-        self.herdr.state("working")
+        if self.herdr is not None:
+            self.herdr.state("working")
         self.agent.reset_cancel()
         self.busy, self.stopping, self.quit_requested = True, False, False
         self.turns_started += 1
@@ -1861,7 +1869,8 @@ class Interactive:
                     self.stopping = False
                     self.renderer.close_line()
                     self.busy = False
-                self.herdr.state("idle")
+                    if self.herdr is not None and self.asking is None:
+                        self.herdr.state("idle")
                 self.refresh()
 
         self.worker = threading.Thread(target=work, name="freehand-turn", daemon=True)
@@ -2028,47 +2037,44 @@ class Interactive:
         if key in self.overrides:                       # picked since --model/--effort: /new keeps the pick
             self.overrides[key] = value
 
+    @contextlib.contextmanager
+    def _dialog(self, title: str, state: str = "blocked"):
+        # A turn can finish while a picker is open, or still be running when the picker closes.
+        with self.queue_lock:
+            self.asking = title
+            if self.herdr is not None:
+                self.herdr.state(state)
+        try:
+            yield
+        finally:
+            with self.queue_lock:
+                self.asking = None
+                if self.herdr is not None:
+                    self.herdr.state("working" if self.busy else "idle")
+
     def select(self, title: str, rows: list[tuple[str, str]], initial: int = 0, subtitle: str = "",
                filterable: bool = True, **more: Any) -> Any:
-        self.herdr.state("blocked", message=title)
-        self.asking = title
-        try:
+        with self._dialog(title):
             return tui.select(title, rows, style=self.style, subtitle=subtitle, initial=initial, filterable=filterable,
                               input=self.pt_input, output=self.pt_output, log=self.log, **more)
-        finally:
-            self.asking = None
-            self.herdr.state("idle")
 
     def secret(self, title: str, subtitle: str = "") -> str | None:
         """Something typed without being shown (an API key). It is returned to the caller and kept nowhere here."""
-        self.herdr.state("blocked", message=title)
-        self.asking = title
-        try:
+        with self._dialog(title):
             return tui.secret(title, style=self.style, subtitle=subtitle, input=self.pt_input, output=self.pt_output,
                               log=self.log)
-        finally:
-            self.asking = None
-            self.herdr.state("idle")
 
     def wait(self, label: str, work: Any, tail: Any = None) -> tuple[bool, Any]:
         """Run *work* (the network, a browser, a server starting) while the screen says what is being waited for;
         *tail* gives what a command has written so far, shown under it."""
-        self.asking = label
-        try:
+        with self._dialog(label, "working"):
             return tui.wait(label, work, style=self.style, input=self.pt_input, output=self.pt_output, log=self.log,
                             tail=tail)
-        finally:
-            self.asking = None
 
     def ask(self, title: str, subtitle: str = "", default: str = "") -> str | None:
-        self.herdr.state("blocked", message=title)
-        self.asking = title
-        try:
+        with self._dialog(title):
             return tui.ask(title, style=self.style, subtitle=subtitle, default=default, input=self.pt_input,
                            output=self.pt_output, log=self.log)
-        finally:
-            self.asking = None
-            self.herdr.state("idle")
 
     def say(self, text: str, style_: str = "") -> None:
         self.renderer.info(Text(text, style=style_))
